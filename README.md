@@ -1,5 +1,7 @@
 # disk-space-keeper
 
+[![CI](https://github.com/AndiF1208/disk-space-keeper/actions/workflows/ci.yml/badge.svg)](https://github.com/AndiF1208/disk-space-keeper/actions/workflows/ci.yml)
+
 Automatically free disk space on macOS by cleaning Xcode DerivedData, simulator and developer caches whenever free space drops below a threshold.
 
 `disk-space-keeper` is a single Python script with no dependencies. Run it on a schedule with launchd or cron. While your disk has enough free space, it does nothing. When free space falls below `threshold_gb`, it deletes regenerable data from an explicit allowlist, oldest first. It stops as soon as `target_gb` is free again.
