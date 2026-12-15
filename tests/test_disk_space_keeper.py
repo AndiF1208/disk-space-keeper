@@ -1,0 +1,186 @@
+import fcntl
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import disk_space_keeper as dsk  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOUR = 3600
+
+
+class KeeperTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cache = os.path.join(self.tmp, 'cache')
+        os.mkdir(self.cache)
+        self.now = time.time()
+
+    def make(self, name, age_hours, parent=None):
+        path = os.path.join(parent or self.cache, name)
+        os.mkdir(path)
+        with open(os.path.join(path, 'data'), 'wb') as fh:
+            fh.write(b'x' * 4096)
+        stamp = self.now - age_hours * HOUR
+        for p in (os.path.join(path, 'data'), path):
+            os.utime(p, (stamp, stamp))
+        return path
+
+    def cfg(self, **overrides):
+        cfg = dict(dsk.DEFAULT_CONFIG, volume=self.tmp, protected=[],
+                   lock_file=os.path.join(self.tmp, 'lock'), log_file=os.path.join(self.tmp, 'log.jsonl'),
+                   targets=[{'path': self.cache, 'mode': 'contents', 'min_age_hours': 24}])
+        cfg.update(overrides)
+        return cfg
+
+    def run_keeper(self, cfg, free_fn, dry_run=False):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return dsk.run(cfg, dry_run, free_fn, now=self.now)
+
+    def test_no_action_above_threshold(self):
+        old = self.make('old', 100)
+        report = self.run_keeper(self.cfg(), lambda _: 50)
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual(report['deleted'], [])
+        self.assertEqual(report['exit'], dsk.EXIT_OK)
+
+    def test_only_old_items_are_deleted(self):
+        old, new = self.make('old', 100), self.make('new', 1)
+        report = self.run_keeper(self.cfg(), lambda _: 10)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(new))
+        self.assertEqual([d['path'] for d in report['deleted']], [os.path.realpath(old)])
+
+    def test_stops_at_target_oldest_first(self):
+        paths = [self.make('a', 300), self.make('b', 200), self.make('c', 100)]
+
+        def free(_):
+            return 20 + 5 * sum(not os.path.exists(p) for p in paths)
+
+        self.run_keeper(self.cfg(), free)
+        self.assertEqual([os.path.exists(p) for p in paths], [False, False, True])
+
+    def test_protected_path_is_refused(self):
+        old = self.make('old', 100)
+        report = self.run_keeper(self.cfg(protected=[self.cache]), lambda _: 10)
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual(len(report['skipped']), 1)
+
+    def test_home_and_root_are_refused(self):
+        for path in ('/', '~'):
+            with self.assertRaises(dsk.Refused):
+                dsk.check_target(dsk.expand(path), [])
+
+    def test_symlink_target_is_refused(self):
+        old = self.make('old', 100)
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(self.cache, link)
+        cfg = self.cfg(targets=[{'path': link, 'mode': 'contents', 'min_age_hours': 0}])
+        report = self.run_keeper(cfg, lambda _: 10)
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual(report['skipped'][0]['reason'], 'target path contains a symlink')
+
+    def test_symlinked_protected_entry_and_destination_are_refused(self):
+        alias = os.path.join(self.tmp, 'alias')
+        os.symlink(self.cache, alias)
+        for protected in (alias, self.cache):
+            with self.assertRaises(dsk.Refused):
+                dsk.check_target(self.cache, [protected])
+
+    def test_unreadable_candidate_is_kept(self):
+        old = self.make('old', 100)
+        os.chmod(old, 0)
+        self.addCleanup(os.chmod, old, 0o700)
+        if os.access(old, os.R_OK):
+            self.skipTest('running as root')
+        report = self.run_keeper(self.cfg(), lambda _: 10)
+        self.assertTrue(os.path.lexists(old))
+        self.assertEqual(report['deleted'], [])
+
+    def test_lock_file_inside_target_is_a_config_error(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            json.dump(self.cfg(lock_file=os.path.join(self.cache, 'lock')), fh)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
+
+    def test_non_object_config_exits_5(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            fh.write('[]')
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
+
+    def test_free_space_error_exits_5(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            json.dump(self.cfg(), fh)
+
+        def broken(_):
+            raise FileNotFoundError('no such volume')
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(dsk.main(['--config', cfg_path], free_fn=broken), dsk.EXIT_ERROR)
+
+    def test_symlink_inside_target_is_unlinked_not_followed(self):
+        keep = self.make('keep', 100, parent=self.tmp)
+        link = os.path.join(self.cache, 'link')
+        os.symlink(keep, link)
+        stamp = self.now - 100 * HOUR
+        os.utime(link, (stamp, stamp), follow_symlinks=False)
+        self.run_keeper(self.cfg(), lambda _: 10)
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.exists(os.path.join(keep, 'data')))
+
+    def test_dry_run_deletes_nothing(self):
+        old = self.make('old', 100)
+        report = self.run_keeper(self.cfg(), lambda _: 10, dry_run=True)
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual(len(report['deleted']), 1)
+
+    def test_emergency_exit_code(self):
+        report = self.run_keeper(self.cfg(), lambda _: 1)
+        self.assertEqual(report['exit'], dsk.EXIT_EMERGENCY)
+
+    def test_lock_held_exits_4(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            json.dump(self.cfg(), fh)
+        with open(os.path.join(self.tmp, 'lock'), 'w') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = dsk.main(['--config', cfg_path], free_fn=lambda _: 50)
+        self.assertEqual(rc, dsk.EXIT_LOCKED)
+
+    def test_main_writes_log_line(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            json.dump(self.cfg(), fh)
+        with redirect_stdout(io.StringIO()):
+            rc = dsk.main(['--config', cfg_path], free_fn=lambda _: 50)
+        self.assertEqual(rc, dsk.EXIT_OK)
+        with open(os.path.join(self.tmp, 'log.jsonl')) as fh:
+            self.assertEqual(json.loads(fh.readline())['exit'], dsk.EXIT_OK)
+
+    def test_invalid_config_exits_5(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            json.dump(self.cfg(threshold_gb=50, target_gb=30), fh)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
+
+    def test_example_config_matches_defaults(self):
+        with open(os.path.join(ROOT, 'config.example.json')) as fh:
+            self.assertEqual(json.load(fh), dsk.DEFAULT_CONFIG)
+
+
+if __name__ == '__main__':
+    unittest.main()

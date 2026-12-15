@@ -1,0 +1,50 @@
+{
+  "volume": "~",
+  "threshold_gb": 25,
+  "target_gb": 30,
+  "emergency_gb": 5,
+  "lock_file": "~/.cache/disk-space-keeper/lock",
+  "log_file": "~/.cache/disk-space-keeper/log.jsonl",
+  "protected": [
+    "~/Documents",
+    "~/Desktop",
+    "~/Pictures"
+  ],
+  "targets": [
+    {
+      "path": "~/Library/Developer/Xcode/DerivedData",
+      "mode": "contents",
+      "min_age_hours": 24
+    },
+    {
+      "path": "~/Library/Caches/com.apple.dt.Xcode",
+      "mode": "whole",
+      "min_age_hours": 24
+    },
+    {
+      "path": "~/Library/Developer/CoreSimulator/Caches",
+      "mode": "contents",
+      "min_age_hours": 24
+    },
+    {
+      "path": "~/Library/Developer/Xcode/iOS DeviceSupport",
+      "mode": "contents",
+      "min_age_hours": 720
+    },
+    {
+      "path": "~/Library/Caches/pip",
+      "mode": "whole",
+      "min_age_hours": 24
+    },
+    {
+      "path": "~/.npm/_cacache",
+      "mode": "whole",
+      "min_age_hours": 24
+    },
+    {
+      "path": "~/Library/Caches/Homebrew",
+      "mode": "contents",
+      "min_age_hours": 24
+    }
+  ]
+}
