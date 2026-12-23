@@ -125,17 +125,12 @@ def within(child, parent):
     for spelling in (child, os.path.realpath(child)):
         if any(spelling == p or spelling.startswith(p.rstrip('/') + '/') for p in parents):
             return True
-    try:
-        ref = os.stat(parent)
-    except OSError:
+    if not os.path.exists(parent):
         return False
     for path in (child, os.path.realpath(child)):
         while True:
-            try:
-                if os.path.samestat(os.stat(path), ref):
-                    return True
-            except OSError:
-                pass
+            if os.path.exists(path) and os.path.samefile(path, parent):
+                return True
             up = os.path.dirname(path)
             if up == path:
                 break
