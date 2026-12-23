@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import disk_space_keeper as dsk  # noqa: E402
@@ -44,6 +45,13 @@ class KeeperTest(unittest.TestCase):
     def run_keeper(self, cfg, free_fn, dry_run=False):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             return dsk.run(cfg, dry_run, free_fn, now=self.now)
+
+    def run_main(self, cfg, free_fn, *args):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        with open(cfg_path, 'w') as fh:
+            json.dump(cfg, fh)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return dsk.main(['--config', cfg_path, *args], free_fn=free_fn)
 
     def test_no_action_above_threshold(self):
         old = self.make('old', 100)
@@ -176,6 +184,61 @@ class KeeperTest(unittest.TestCase):
             json.dump(self.cfg(threshold_gb=50, target_gb=30), fh)
         with redirect_stderr(io.StringIO()):
             self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
+
+    def test_unusable_log_deletes_nothing(self):
+        old = self.make('old', 100)
+        rc = self.run_main(self.cfg(log_file=self.tmp), lambda _: 10)
+        self.assertEqual(rc, dsk.EXIT_ERROR)
+        self.assertTrue(os.path.exists(old))
+
+    def test_unknown_key_and_relative_path_exit_5(self):
+        target = {'path': 'cache', 'mode': 'contents', 'min_age_hours': 24}
+        for wrong in ({'protect': []}, {'protected': ['Keep']}, {'targets': [target]}):
+            with self.subTest(wrong):
+                self.assertEqual(self.run_main(self.cfg(**wrong), lambda _: 50), dsk.EXIT_ERROR)
+
+    def test_lock_and_log_inside_target_through_symlink_exit_5(self):
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(self.make('sub', 1), link)
+        for key in ('lock_file', 'log_file'):
+            with self.subTest(key):
+                cfg = self.cfg(**{key: os.path.join(link, 'file')})
+                self.assertEqual(self.run_main(cfg, lambda _: 50), dsk.EXIT_ERROR)
+
+    def test_real_parent_of_symlinked_home_is_refused(self):
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(self.make('home', 1), link)
+        with mock.patch.dict(os.environ, HOME=link), self.assertRaises(dsk.Refused):
+            dsk.check_target(self.cache, [])
+
+    def test_entry_changed_during_run_is_kept(self):
+        first, second = self.make('first', 200), self.make('second', 100)
+
+        def free(_):
+            if not os.path.exists(first) and os.path.exists(second):
+                os.utime(os.path.join(second, 'data'))
+            return 10
+
+        report = self.run_keeper(self.cfg(), free)
+        self.assertTrue(os.path.exists(os.path.join(second, 'data')))
+        self.assertEqual([d['path'] for d in report['deleted']], [first])
+        self.assertEqual(report['errors'], [])
+
+    def test_main_dry_run_keeps_old_entry(self):
+        old = self.make('old', 100)
+        self.assertEqual(self.run_main(self.cfg(), lambda _: 10, '--dry-run'), dsk.EXIT_OK)
+        self.assertTrue(os.path.exists(old))
+
+    def test_old_folder_with_fresh_inner_file_is_kept(self):
+        old = self.make('old', 100)
+        os.utime(os.path.join(old, 'data'))
+        self.run_keeper(self.cfg(), lambda _: 10)
+        self.assertTrue(os.path.exists(old))
+
+    def test_mode_whole_deletes_the_folder(self):
+        old = self.make('old', 100)
+        self.run_keeper(self.cfg(targets=[{'path': old, 'mode': 'whole', 'min_age_hours': 24}]), lambda _: 10)
+        self.assertFalse(os.path.exists(old))
 
     def test_example_config_matches_defaults(self):
         with open(os.path.join(ROOT, 'config.example.json')) as fh:

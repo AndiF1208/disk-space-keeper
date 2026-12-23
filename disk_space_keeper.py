@@ -60,7 +60,7 @@ def free_gb(path):
 
 
 def valid_path(value):
-    if not isinstance(value, str) or value == '' or '\x00' in value:
+    if not isinstance(value, str) or not value.startswith(('/', '~')) or '\x00' in value:
         return False
     try:
         os.fsencode(value)
@@ -90,6 +90,9 @@ def load_config(path, required):
         raise ConfigError('cannot read config %s: %s' % (path, exc))
     if not isinstance(data, dict):
         raise ConfigError('config must be a JSON object')
+    unknown = sorted(set(data) - set(DEFAULT_CONFIG))
+    if unknown:
+        raise ConfigError('unknown config key: ' + ', '.join(unknown))
     cfg = {**DEFAULT_CONFIG, **data}
     numbers = [cfg.get(k) for k in ('emergency_gb', 'threshold_gb', 'target_gb')]
     if not all(valid_number(n) for n in numbers):
@@ -98,9 +101,9 @@ def load_config(path, required):
         raise ConfigError('require emergency_gb <= threshold_gb <= target_gb')
     for key in ('volume', 'lock_file', 'log_file'):
         if not valid_path(cfg.get(key)):
-            raise ConfigError(key + ' must be a path')
+            raise ConfigError(key + ' must be a path starting with / or ~')
     if not isinstance(cfg.get('protected'), list) or not all(valid_path(p) for p in cfg['protected']):
-        raise ConfigError('protected must be a list of paths')
+        raise ConfigError('protected must be a list of paths starting with / or ~')
     if not isinstance(cfg.get('targets'), list):
         raise ConfigError('targets must be a list')
     for t in cfg['targets']:
@@ -108,7 +111,8 @@ def load_config(path, required):
                 and valid_number(t.get('min_age_hours'))):
             raise ConfigError('invalid target (need path, mode contents|whole, min_age_hours >= 0): %r' % (t,))
         for key in ('lock_file', 'log_file'):
-            if within(expand(cfg[key]), expand(t['path'])):
+            path = expand(cfg[key])
+            if any(within(p, expand(t['path'])) for p in (path, os.path.realpath(path))):
                 raise ConfigError('%s must not be inside target %s' % (key, t['path']))
     return cfg
 
@@ -143,7 +147,7 @@ def check_target(path, protected):
     if os.path.realpath(path) != path:
         raise Refused('target path contains a symlink')
     home = expand('~')
-    if within(home, path) or within('/System/Volumes/Data', path):
+    if any(within(h, path) for h in (home, os.path.realpath(home))) or within('/System/Volumes/Data', path):
         raise Refused('target is the root, the home folder or one of its parents')
     for p in protected:
         entry = expand(p)
@@ -216,10 +220,15 @@ def candidates(real, mode, min_age_hours, now):
     return [(path, size, ident) for _, path, size, ident in sorted(found)]
 
 
-def remove(path, ident):
+def remove(path, ident, min_age_hours, now):
+    """Measure the entry again and delete it; return False if it is too young by now."""
     with directory(os.path.dirname(path)) as fd:
         volume = os.fstat(fd).st_dev, os.fstatvfs(fd).f_fsid
-        visit(fd, os.path.basename(path), volume, delete=True, expected=ident)
+        name = os.path.basename(path)
+        if now - visit(fd, name, volume, expected=ident)[1] < min_age_hours * 3600:
+            return False
+        visit(fd, name, volume, delete=True, expected=ident)
+    return True
 
 
 def run(cfg, dry_run, free_fn=free_gb, now=None):
@@ -262,7 +271,8 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
                     break
                 if not dry_run:
                     try:
-                        remove(item, ident)
+                        if not remove(item, ident, target['min_age_hours'], now):
+                            continue
                     except (OSError, RecursionError) as exc:
                         report['errors'].append({'path': item, 'error': str(exc)})
                         continue
@@ -315,8 +325,8 @@ def main(argv=None, free_fn=free_gb):
         except BlockingIOError:
             print('another run holds the lock: ' + lock_path, file=sys.stderr)
             return EXIT_LOCKED
-        report = run(cfg, args.dry_run, free_fn)
         with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
+            report = run(cfg, args.dry_run, free_fn)
             log.write(json.dumps(report) + '\n')
         return report['exit']
     except OSError as exc:
