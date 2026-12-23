@@ -127,6 +127,24 @@ class KeeperTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
 
+    def test_deeply_nested_config_exits_5(self):
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        depth = sys.getrecursionlimit() + 100
+        with open(cfg_path, 'w') as fh:
+            fh.write('{"volume":' + '[' * depth + 'null' + ']' * depth + '}')
+        # Use the recursive decoder even on Python versions whose C decoder is iterative.
+        with mock.patch.object(json.scanner, 'make_scanner', json.scanner.py_make_scanner):
+            decoder = json.JSONDecoder()
+        with mock.patch.object(json, 'load', side_effect=lambda fh: decoder.decode(fh.read())), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
+        # Real decoder: newer Python versions parse this but cannot format it for the error message.
+        for depth in (20000, 50000, 80000, 100000):
+            with self.subTest(depth=depth), redirect_stderr(io.StringIO()):
+                with open(cfg_path, 'w') as fh:
+                    fh.write('{"targets":[' + '[' * depth + ']' * depth + ']}')
+                self.assertEqual(dsk.main(['--config', cfg_path]), dsk.EXIT_ERROR)
+
     def test_free_space_error_exits_5(self):
         cfg_path = os.path.join(self.tmp, 'config.json')
         with open(cfg_path, 'w') as fh:
@@ -197,6 +215,23 @@ class KeeperTest(unittest.TestCase):
             with self.subTest(wrong):
                 self.assertEqual(self.run_main(self.cfg(**wrong), lambda _: 50), dsk.EXIT_ERROR)
 
+    def test_paths_must_expand_to_absolute_without_parent_components(self):
+        alias = os.path.join(self.tmp, 'alias')
+        os.symlink(self.cache, alias)
+        with mock.patch('pwd.getpwnam', side_effect=KeyError):
+            for path in ('~unknown-user/cache', os.path.join(alias, '..', 'cache')):
+                with self.subTest(path=path):
+                    target = dict(self.cfg()['targets'][0], path=path)
+                    self.assertEqual(self.run_main(self.cfg(targets=[target]), lambda _: 10), dsk.EXIT_ERROR)
+
+    def test_relative_config_argument_is_accepted(self):
+        with open(os.path.join(self.tmp, 'config.json'), 'w') as fh:
+            json.dump(self.cfg(), fh)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(dsk.main(['--config', 'config.json'], free_fn=lambda _: 50), dsk.EXIT_OK)
+
     def test_lock_and_log_inside_target_through_symlink_exit_5(self):
         link = os.path.join(self.tmp, 'link')
         os.symlink(self.make('sub', 1), link)
@@ -205,11 +240,68 @@ class KeeperTest(unittest.TestCase):
                 cfg = self.cfg(**{key: os.path.join(link, 'file')})
                 self.assertEqual(self.run_main(cfg, lambda _: 50), dsk.EXIT_ERROR)
 
+    def test_lock_and_log_reject_protected_paths_config_and_fifos(self):
+        config = os.path.join(self.tmp, 'config.json')
+        alias = os.path.join(self.tmp, 'hardlink')
+        with open(config, 'w'):
+            pass
+        os.link(config, alias)
+        keep = self.make('keep', 100, parent=self.tmp)
+        fifo = os.path.join(self.tmp, 'fifo')
+        os.mkfifo(fifo)
+        # A reader lets the test complete even if the logger opens the FIFO in blocking mode.
+        self.addCleanup(os.close, os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+        for key in ('lock_file', 'log_file'):
+            for index, path in enumerate((config, alias, os.path.join(keep, 'state'), fifo)):
+                with self.subTest(key=key, path=path):
+                    old = self.make('%s-%d' % (key, index), 100)
+                    cfg = self.cfg(protected=[keep], **{key: path})
+                    free = mock.Mock(return_value=10)
+                    self.assertEqual(self.run_main(cfg, free), dsk.EXIT_ERROR)
+                    free.assert_not_called()
+                    self.assertTrue(os.path.exists(old))
+
+    def test_volume_inside_target_exits_5_before_cleanup(self):
+        old = self.make('old', 100)
+        alias = os.path.join(self.tmp, 'alias')
+        os.symlink(old, alias)
+        for volume in (old, alias):
+            with self.subTest(volume=volume):
+                self.assertEqual(self.run_main(self.cfg(volume=volume), lambda _: 10), dsk.EXIT_ERROR)
+                self.assertTrue(os.path.exists(old))
+
+    def test_volume_through_link_inside_target_is_still_measured_after_cleanup(self):
+        outside = os.path.join(self.tmp, 'outside')
+        os.mkdir(outside)
+        inner, alias = os.path.join(self.cache, 'inner'), os.path.join(self.tmp, 'alias')
+        os.symlink(outside, inner)
+        os.symlink(inner, alias)
+        stamp = self.now - 100 * HOUR
+        os.utime(inner, (stamp, stamp), follow_symlinks=False)
+
+        def measure(path):
+            os.stat(path)
+            return 10
+
+        self.assertEqual(self.run_main(self.cfg(volume=alias), measure), dsk.EXIT_OK)
+        self.assertFalse(os.path.lexists(inner))
+
     def test_real_parent_of_symlinked_home_is_refused(self):
         link = os.path.join(self.tmp, 'link')
         os.symlink(self.make('home', 1), link)
         with mock.patch.dict(os.environ, HOME=link), self.assertRaises(dsk.Refused):
             dsk.check_target(self.cache, [])
+
+    def test_case_variant_parent_of_symlinked_home_or_protected_path_is_refused(self):
+        variant = os.path.join(self.tmp, 'CACHE')
+        if not os.path.exists(variant):
+            self.skipTest('case-sensitive file system')
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(self.make('real', 1), link)
+        for home, protected in ((link, []), (self.tmp, [link])):
+            with self.subTest(protected=protected), mock.patch.dict(os.environ, HOME=home):
+                with self.assertRaises(dsk.Refused):
+                    dsk.check_target(variant, protected)
 
     def test_entry_changed_during_run_is_kept(self):
         first, second = self.make('first', 200), self.make('second', 100)
@@ -223,6 +315,56 @@ class KeeperTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(second, 'data')))
         self.assertEqual([d['path'] for d in report['deleted']], [first])
         self.assertEqual(report['errors'], [])
+
+    def test_fresh_descendant_after_last_measurement_stops_deletion(self):
+        listdir = os.listdir
+        for name, create in (('file', lambda p: open(p, 'w').close()),
+                             ('link', lambda p: os.symlink('data', p)),
+                             ('directory', os.mkdir)):
+            with self.subTest(name=name):
+                old = self.make('old-' + name, 100)
+                fresh = os.path.join(old, name)
+                first_stat = os.stat(old)
+                visits = 0
+
+                def add_during_deletion(fd):
+                    nonlocal visits
+                    if os.path.samestat(first_stat, os.fstat(fd)):
+                        visits += 1
+                        if visits == 3:
+                            create(fresh)
+                    return listdir(fd)
+
+                with mock.patch.object(dsk.os, 'listdir', side_effect=add_during_deletion):
+                    report = self.run_keeper(self.cfg(), lambda _: 10)
+                self.assertTrue(os.path.lexists(fresh))
+                self.assertEqual(report['deleted'], [])
+                self.assertEqual(report['exit'], dsk.EXIT_ERROR)
+                self.assertEqual([e['path'] for e in report['errors']], [old])
+
+    def test_contents_target_mount_is_skipped(self):
+        old = self.make('old', 100)
+        with mock.patch.object(dsk.os.path, 'ismount', side_effect=lambda path: path == self.cache):
+            report = self.run_keeper(self.cfg(), lambda _: 10)
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual([e['path'] for e in report['skipped']], [self.cache])
+        self.assertEqual(report['exit'], dsk.EXIT_OK)
+
+    def test_unsearchable_target_is_an_error_and_missing_target_is_silent(self):
+        lstat = os.lstat
+        missing = dict(self.cfg()['targets'][0], path=os.path.join(self.tmp, 'missing'))
+
+        def guarded_lstat(path, *args, **kwargs):
+            if path == self.cache:
+                raise PermissionError('parent is not searchable')
+            return lstat(path, *args, **kwargs)
+
+        cfg = self.cfg(targets=[missing, *self.cfg()['targets']])
+        with mock.patch.object(dsk.os, 'lstat', side_effect=guarded_lstat):
+            report = self.run_keeper(cfg, lambda _: 10)
+        self.assertEqual([e['path'] for e in report['errors']], [self.cache])
+        self.assertEqual(report['skipped'], [])
+        self.assertEqual(report['exit'], dsk.EXIT_ERROR)
 
     def test_main_dry_run_keeps_old_entry(self):
         old = self.make('old', 100)

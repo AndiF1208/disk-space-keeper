@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """disk-space-keeper: free disk space on macOS automatically when it runs low.
 
-Deletes only regenerable data from an explicit allowlist (Xcode DerivedData,
-simulator and developer caches), oldest first, and only while free space is
-below a threshold. Python 3.9+ standard library only.
+Deletes allowlisted caches (by default Xcode, simulator and developer caches).
+Once free space is below a threshold, it cleans up, oldest first within each
+target, until a target amount is free. Python 3.9+ standard library only.
 """
 import argparse
 import datetime
 import errno
 import fcntl
 import json
-import math
 import os
 import shutil
 import stat
@@ -60,21 +59,18 @@ def free_gb(path):
 
 
 def valid_path(value):
-    if not isinstance(value, str) or not value.startswith(('/', '~')) or '\x00' in value:
+    if not isinstance(value, str) or '\x00' in value:
         return False
     try:
+        value = os.path.expanduser(value)
         os.fsencode(value)
     except UnicodeEncodeError:
         return False
-    return True
+    return os.path.isabs(value) and '..' not in value.split('/')
 
 
 def valid_number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    if isinstance(value, float) and not math.isfinite(value):
-        return False
-    return 0 <= value <= 10 ** 9
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 10 ** 9
 
 
 def load_config(path, required):
@@ -86,7 +82,7 @@ def load_config(path, required):
         if required:
             raise ConfigError('config file not found: ' + path)
         data = {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ConfigError('cannot read config %s: %s' % (path, exc))
     if not isinstance(data, dict):
         raise ConfigError('config must be a JSON object')
@@ -110,10 +106,13 @@ def load_config(path, required):
         if not (isinstance(t, dict) and valid_path(t.get('path')) and t.get('mode') in ('contents', 'whole')
                 and valid_number(t.get('min_age_hours'))):
             raise ConfigError('invalid target (need path, mode contents|whole, min_age_hours >= 0): %r' % (t,))
-        for key in ('lock_file', 'log_file'):
-            path = expand(cfg[key])
-            if any(within(p, expand(t['path'])) for p in (path, os.path.realpath(path))):
+    for key in ('volume', 'lock_file', 'log_file'):
+        value = expand(cfg[key])
+        for t in cfg['targets']:
+            if within(value, expand(t['path'])):
                 raise ConfigError('%s must not be inside target %s' % (key, t['path']))
+        if key != 'volume' and any(within(value, expand(p)) for p in [path, *cfg['protected']]):
+            raise ConfigError(key + ' must not overlap a protected path or the config file')
     return cfg
 
 
@@ -122,39 +121,37 @@ def within(child, parent):
 
     Identity (device and inode) also catches case-insensitive spellings and aliases.
     """
-    if child == parent or child.startswith(parent.rstrip('/') + '/'):
-        return True
+    parents = (parent, os.path.realpath(parent))
+    for spelling in (child, os.path.realpath(child)):
+        if any(spelling == p or spelling.startswith(p.rstrip('/') + '/') for p in parents):
+            return True
     try:
         ref = os.stat(parent)
     except OSError:
         return False
-    path = child
-    while True:
-        try:
-            st = os.stat(path)
-            if (st.st_dev, st.st_ino) == (ref.st_dev, ref.st_ino):
-                return True
-        except OSError:
-            pass
-        up = os.path.dirname(path)
-        if up == path:
-            return False
-        path = up
+    for path in (child, os.path.realpath(child)):
+        while True:
+            try:
+                if os.path.samestat(os.stat(path), ref):
+                    return True
+            except OSError:
+                pass
+            up = os.path.dirname(path)
+            if up == path:
+                break
+            path = up
+    return False
 
 
 def check_target(path, protected):
-    """Return the target path or raise Refused. Only symlink-free paths are accepted."""
     if os.path.realpath(path) != path:
         raise Refused('target path contains a symlink')
-    home = expand('~')
-    if any(within(h, path) for h in (home, os.path.realpath(home))) or within('/System/Volumes/Data', path):
+    if within(expand('~'), path) or within('/System/Volumes/Data', path):
         raise Refused('target is the root, the home folder or one of its parents')
     for p in protected:
         entry = expand(p)
-        for guarded in {entry, os.path.realpath(entry)}:  # the entry itself and its destination
-            if within(path, guarded) or within(guarded, path):
-                raise Refused('target overlaps protected path ' + entry)
-    return path
+        if within(path, entry) or within(entry, path):
+            raise Refused('target overlaps protected path ' + entry)
 
 
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -164,17 +161,16 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 def directory(path):
     fd = os.open('/', DIR_FLAGS)
     try:
-        for part in path.split('/'):
-            if part:
-                child = os.open(part, DIR_FLAGS, dir_fd=fd)
-                os.close(fd)
-                fd = child
+        for part in filter(None, path.split('/')):
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
         yield fd
     finally:
         os.close(fd)
 
 
-def visit(parent, name, volume, delete=False, expected=None):
+def visit(parent, name, volume, cutoff=None, expected=None):
     """Measure or remove one entry relative to an open directory."""
     st = os.stat(name, dir_fd=parent, follow_symlinks=False)
     ident = st.st_dev, st.st_ino
@@ -182,6 +178,8 @@ def visit(parent, name, volume, delete=False, expected=None):
         raise OSError(errno.ESTALE, 'changed since it was checked', name)
     if st.st_dev != volume[0]:
         raise OSError(errno.EXDEV, 'mount boundary', name)
+    if cutoff is not None and st.st_mtime > cutoff:
+        raise OSError(errno.ESTALE, 'modified within the minimum age', name)
     size, newest = st.st_blocks * 512, st.st_mtime
     if stat.S_ISDIR(st.st_mode):
         fd = os.open(name, DIR_FLAGS, dir_fd=parent)
@@ -191,20 +189,22 @@ def visit(parent, name, volume, delete=False, expected=None):
             if os.fstatvfs(fd).f_fsid != volume[1]:
                 raise OSError(errno.EXDEV, 'mount boundary', name)
             for child in os.listdir(fd):
-                count, stamp, _ = visit(fd, child, volume, delete)
+                count, stamp, _ = visit(fd, child, volume, cutoff)
                 size += count
                 newest = max(newest, stamp)
         finally:
             os.close(fd)
-        if delete:
+        if cutoff is not None:
             os.rmdir(name, dir_fd=parent)
-    elif delete:
+    elif cutoff is not None:
         os.unlink(name, dir_fd=parent)
     return size, newest, ident
 
 
-def candidates(real, mode, min_age_hours, now):
+def candidates(real, mode, cutoff):
     """(path, bytes, identity) eligible for deletion, oldest first."""
+    if mode == 'contents' and os.path.ismount(real):
+        raise Refused('target is a mount point')
     base = os.path.dirname(real) if mode == 'whole' else real
     found = []
     with directory(base) as fd:
@@ -215,26 +215,26 @@ def candidates(real, mode, min_age_hours, now):
                 size, newest, ident = visit(fd, name, volume)
             except (OSError, RecursionError):
                 continue
-            if now - newest >= min_age_hours * 3600:
+            if newest <= cutoff:
                 found.append((newest, os.path.join(base, name), size, ident))
     return [(path, size, ident) for _, path, size, ident in sorted(found)]
 
 
-def remove(path, ident, min_age_hours, now):
+def remove(path, ident, cutoff):
     """Measure the entry again and delete it; return False if it is too young by now."""
     with directory(os.path.dirname(path)) as fd:
         volume = os.fstat(fd).st_dev, os.fstatvfs(fd).f_fsid
         name = os.path.basename(path)
-        if now - visit(fd, name, volume, expected=ident)[1] < min_age_hours * 3600:
+        if visit(fd, name, volume, expected=ident)[1] > cutoff:
             return False
-        visit(fd, name, volume, delete=True, expected=ident)
+        visit(fd, name, volume, cutoff, expected=ident)
     return True
 
 
 def run(cfg, dry_run, free_fn=free_gb, now=None):
     """Clean up as configured and return the run report."""
     now = time.time() if now is None else now
-    volume = expand(cfg['volume'])
+    volume = os.path.realpath(expand(cfg['volume']))
     before = free_fn(volume)
     report = {'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
               'dry_run': dry_run, 'free_gb_before': round(before, 2),
@@ -254,11 +254,13 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
             if done():
                 break
             path = expand(target['path'])
+            cutoff = now - target['min_age_hours'] * 3600
             try:
-                if not os.path.lexists(path):
-                    continue
-                real = check_target(path, cfg['protected'])
-                items = candidates(real, target['mode'], target['min_age_hours'], now)
+                os.lstat(path)
+                check_target(path, cfg['protected'])
+                items = candidates(path, target['mode'], cutoff)
+            except FileNotFoundError:
+                continue
             except Refused as exc:
                 report['skipped'].append({'path': path, 'reason': str(exc)})
                 print('skip %s: %s' % (path, exc))
@@ -269,24 +271,20 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
             for item, size, ident in items:
                 if done():
                     break
-                if not dry_run:
-                    try:
-                        if not remove(item, ident, target['min_age_hours'], now):
-                            continue
-                    except (OSError, RecursionError) as exc:
-                        report['errors'].append({'path': item, 'error': str(exc)})
+                try:
+                    if not dry_run and not remove(item, ident, cutoff):
                         continue
+                except (OSError, RecursionError) as exc:
+                    report['errors'].append({'path': item, 'error': str(exc)})
+                    continue
                 planned += size
                 report['deleted'].append({'path': item, 'bytes': size})
                 print('%s %7.2f GB  %s' % ('would delete' if dry_run else 'deleted', size / GB, item))
     after = free_fn(volume)
     report['free_gb_after'] = round(after, 2)
+    report['exit'] = EXIT_EMERGENCY if after < cfg['emergency_gb'] else EXIT_OK
     if report['errors']:
         report['exit'] = EXIT_ERROR
-    elif after < cfg['emergency_gb']:
-        report['exit'] = EXIT_EMERGENCY
-    else:
-        report['exit'] = EXIT_OK
     for err in report['errors']:
         print('error %s: %s' % (err['path'], err['error']), file=sys.stderr)
     print('%.1f GB free now' % after)
@@ -294,9 +292,15 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
 
 
 def open_private(path, flags):
-    """Open a regular file without following a symlink at its last component."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    return os.open(path, flags | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, flags | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, 'not a regular file', path)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
 
 
 def main(argv=None, free_fn=free_gb):
@@ -315,25 +319,19 @@ def main(argv=None, free_fn=free_gb):
     try:
         cfg = load_config(args.config or DEFAULT_CONFIG_PATH, required=bool(args.config))
         lock_path, log_path = expand(cfg['lock_file']), expand(cfg['log_file'])
-        lock_fd = open_private(lock_path, os.O_RDWR)  # never truncated
-    except (ConfigError, OSError) as exc:
-        print('error: %s' % exc, file=sys.stderr)
-        return EXIT_ERROR
-    try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print('another run holds the lock: ' + lock_path, file=sys.stderr)
-            return EXIT_LOCKED
-        with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
-            report = run(cfg, args.dry_run, free_fn)
-            log.write(json.dumps(report) + '\n')
+        with os.fdopen(open_private(lock_path, os.O_RDWR), 'rb') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('another run holds the lock: ' + lock_path, file=sys.stderr)
+                return EXIT_LOCKED
+            with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
+                report = run(cfg, args.dry_run, free_fn)
+                log.write(json.dumps(report) + '\n')
         return report['exit']
-    except OSError as exc:
+    except (ConfigError, OSError, RecursionError) as exc:
         print('error: %s' % exc, file=sys.stderr)
         return EXIT_ERROR
-    finally:
-        os.close(lock_fd)
 
 
 if __name__ == '__main__':
