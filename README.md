@@ -57,7 +57,7 @@ Without `--config`, the script uses the built-in defaults shown in [`config.exam
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `volume` | `~` | Path whose volume is measured. Must exist. This folder (or its parent for a file), the folders of `lock_file` and `log_file`, and all folders above them must be readable. Otherwise, the run exits with code 5 and deletes nothing. |
+| `volume` | `~` | Path whose volume is measured. Must exist and be readable, even if it is a regular file. All parent folders of this path, `lock_file` and `log_file` must also be readable. Otherwise, the run exits with code 5 and deletes nothing. |
 | `threshold_gb` | `25` | Start cleaning below this many free GB (decimal, as Finder shows them) |
 | `target_gb` | `30` | Stop cleaning once this many GB are free |
 | `emergency_gb` | `5` | Exit with code 3 if free space is still below this after a run without errors |
@@ -66,7 +66,7 @@ Without `--config`, the script uses the built-in defaults shown in [`config.exam
 | `protected` | `~/Documents`, `~/Desktop`, `~/Pictures` | Overlapping targets are skipped |
 | `targets` | see below | Processed in order |
 
-`lock_file` and `log_file` must be regular files with exactly one hard link, outside all targets and protected paths. Neither may be a symlink or refer to the active config file. If these initial checks fail, the run exits with code 5 before deleting anything or writing to either file. Symlinks in `volume` and in these files' parent folders are resolved once at the start. Volume, lock and log files are opened without following symlinks below the resolved paths. The volume is opened once for all measurements, so later path changes have no effect. The log file is opened and checked before deletion begins. It is opened and checked again immediately before the log line is written. The line goes to the file at the resolved `log_file` path at that moment. If that file is a symlink, is reached through one or has more than one hard link, nothing is written. The reason goes to stderr and the run exits with code 5, including in a dry run. A change after this last check can still affect the write.
+`lock_file` and `log_file` must be regular files with exactly one hard link, outside all targets and protected paths. Neither may be a symlink or refer to the active config file. If these initial checks fail, the run exits with code 5 before deleting anything or writing to either file. Symlinks in `volume` and in these files' parent folders are resolved once at the start. Volume, lock and log files are opened without following symlinks below the resolved paths. The volume is checked and opened before any file or folder is created. If it is missing or its last component becomes a symlink after resolution, the run exits with code 5, creates nothing and deletes nothing. It stays open for all measurements, so later path changes have no effect. The lock folder is created before taking the lock. The log folder is created only once per run, while the lock is held. A run that finds another run holding the lock creates no log folder. The log file is opened and checked before deletion begins. It is opened and checked again immediately before the log line is written. The line goes to the file at the resolved `log_file` path at that moment. If that file is a symlink, is reached through one or has more than one hard link, nothing is written. The reason goes to stderr and the run exits with code 5, including in a dry run. A change after this last check can still affect the write.
 
 Each target has three keys.
 
@@ -94,7 +94,7 @@ cp launchd/com.example.disk-space-keeper.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.disk-space-keeper.plist
 ```
 
-It runs hourly at low I/O priority. Completed runs are recorded in the JSON log file. Runs that stop earlier, such as on a config error or a held lock, report only on stderr; to keep the console output, add `StandardOutPath` and `StandardErrorPath` pointing into a private folder.
+It runs hourly at low I/O priority. Completed runs are recorded in the JSON log file. Runs that stop early, such as on a config error or a held lock, report the error on stderr and write no log line. Earlier progress and deletions are on stdout. To keep the console output, add `StandardOutPath` and `StandardErrorPath` pointing into a private folder.
 
 **cron.**
 
@@ -104,13 +104,13 @@ It runs hourly at low I/O priority. Completed runs are recorded in the JSON log 
 
 ## Safety model
 
-- Deletion starts from entries reached through the paths listed under `targets`. Concurrent moves can take an open folder outside those paths while deletion continues.
+- Deletion starts from entries reached through the paths listed under `targets`. An open folder moved elsewhere is still cleaned.
 - The tool refuses a target whose path contains a symlink, or that is `/`, your home folder or one of its parents. If the home folder is itself a symlink, its real location and the parents of that are refused too. It also refuses a target that contains, or sits inside, a `protected` path or the destination of a symlinked protected path. Paths are compared both by spelling and by filesystem identity, so case variants and aliases are caught. A root alias such as `/.vol/<device>/2` is refused as a target and, as a protected path, covers everything below `/`.
 - The tool removes symlinks inside a target without following them.
 - The tool skips unreadable folders and any entry that contains one. It also skips entries that cross a mount boundary. Entries skipped this way, including a `whole` target, are not reported. An old unreadable file can still be deleted from a writable folder.
-- A `contents` target that is itself a mount point is refused and listed as skipped. This check uses the opened directory, so a filesystem mounted there before it opens is refused too. Missing targets are skipped silently. If a target cannot be examined, for example because its parent is not searchable, the run exits with code 5.
-- The tool checks age under the original name, then renames eligible entries to an unpredictable hidden name in the same folder through the open directory descriptor. It deletes them there with identity and age checks. If a check before the rename or the rename itself fails, the entry keeps its original name and none of it is deleted. Only errors after the rename leave a hidden remainder and report its full hidden path. Errors cause exit code 5. After an interruption, only the folder itself may show the remainder. POSIX has no call to delete by an open descriptor, so these checks cannot prevent every race. An entry replaced between the last check and the rename stays under the hidden name and is not deleted in that run. Programs with a folder inside the entry already open, or that find the hidden name, can still move or replace things during deletion. A file placed there between its last check and deletion can be deleted even if it is too young. Do not run cleanup while other programs need that data.
-- The log file must open before deletion begins. The log lists deleted entries. For a dry run it lists what would be deleted. Size estimates can be too high when files share storage. A failed deletion is logged as an error and may have removed part of the entry. If any free-space measurement fails, the run stops with exit code 5 and an error on stderr. No log line is written, including for entries deleted before the failure. An interrupted run may leave no log line. A hidden remainder in a `contents` target is an ordinary entry subject to the same cleanup rules. For a `whole` target, it remains beside the original path and is not cleaned by that target on later runs.
+- A `contents` target is refused and listed as skipped when the opened folder has a different device number from its parent. This detects mounts made before opening, but not same-device mounts. Missing targets are skipped silently. If a target cannot be examined, for example because its parent is not searchable, the run exits with code 5.
+- The tool deletes entries under their own names. It checks each entry's identity and age again just before deletion, and checks every descendant's age before deleting it. A failed deletion may remove part of an entry; what remains keeps its original name. Errors report the original path and cause exit code 5. POSIX has no call to delete by an open descriptor, so these checks cannot prevent every race. Something another program replaces, moves or writes between the last check and deletion can still be deleted, even if it is too young. Do not run cleanup while other programs need that data.
+- The log file must open before deletion begins. The log lists deleted entries. For a dry run it lists what would be deleted. Size estimates can be too high when files share storage. A failed deletion is logged as an error and may have removed part of the entry. If any free-space measurement fails, the run stops with exit code 5 and an error on stderr. No log line is written, including for entries deleted before the failure. An interrupted run may leave no log line.
 
 Most default data can be regenerated. Xcode rebuilds DerivedData build products and indexes. Logs from earlier builds are lost when their entries are deleted. Xcode recreates DeviceSupport when you connect a device with that iOS version.
 
@@ -142,7 +142,7 @@ Yes, but the logs of earlier builds are lost. Xcode rebuilds build products and 
 
 ### How do I remove unavailable iOS simulators?
 
-Run `xcrun simctl delete unavailable`. It removes simulators that the current Xcode SDK does not support. `disk-space-keeper` does not run it for you, because it deletes simulator data outside the allowlist; it only cleans the simulator cache folder.
+Run `xcrun simctl delete unavailable`. It deletes the simulators Xcode lists as unavailable, together with their data. `disk-space-keeper` does not run it for you, because it deletes simulator data outside the allowlist; it only cleans the simulator cache folder.
 
 ### Can I remove old iOS DeviceSupport versions?
 

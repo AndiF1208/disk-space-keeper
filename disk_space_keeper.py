@@ -15,7 +15,7 @@ import shutil
 import stat
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 __version__ = '1.0.0'
 
@@ -127,8 +127,9 @@ def within(child, parent):
         if any(path == p or path.startswith(p.rstrip('/') + '/') for p in parents):
             return True
         while path:
-            if os.path.exists(parent) and os.path.exists(path) and os.path.samefile(path, parent):
-                return True
+            with suppress(OSError):
+                if os.path.samefile(path, parent):
+                    return True
             path = os.path.dirname(path.rstrip('/'))
     return False
 
@@ -147,11 +148,14 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 @contextmanager
-def directory(path):
+def directory(path, create=False, flags=DIR_FLAGS):
     fd = os.open('/', DIR_FLAGS)
     try:
         for part in filter(None, path.split('/')):
-            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+            child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd
@@ -214,19 +218,14 @@ def remove(path, ident, cutoff):
         name = os.path.basename(path)
         if visit(fd, name, volume, expected=ident)[1] > cutoff:
             return False
-        hidden = '.disk-space-keeper-' + os.urandom(16).hex()
-        os.rename(name, hidden, src_dir_fd=fd, dst_dir_fd=fd)
-        try:
-            visit(fd, hidden, volume, cutoff, expected=ident)
-        except (OSError, RecursionError) as exc:
-            raise OSError(errno.EIO, str(exc), os.path.join(os.path.dirname(path), hidden)) from exc
+        visit(fd, name, volume, cutoff, expected=ident)
     return True
 
 
 def run(cfg, dry_run, free_fn=free_gb, now=None):
     """Clean up as configured and return the run report."""
     now = time.time() if now is None else now
-    volume = cfg['volume']
+    volume = expand(cfg['volume'])
     before = free_fn(volume)
     report = {'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
               'dry_run': dry_run, 'free_gb_before': round(before, 2),
@@ -283,13 +282,17 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
     return report
 
 
-def open_private(path, flags):
-    with directory(os.path.dirname(path)) as parent:
+def open_private(path, flags, create=False):
+    with directory(os.path.dirname(path), create=create) as parent:
         fd = os.open(os.path.basename(path), flags | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
                      dir_fd=parent)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise OSError(errno.EINVAL, 'not a regular file with exactly one hard link', path)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError(errno.EINVAL, 'not a regular file with exactly one hard link', path)
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 
 
@@ -308,18 +311,15 @@ def main(argv=None, free_fn=free_gb):
         return EXIT_OK
     try:
         cfg = load_config(args.config or DEFAULT_CONFIG_PATH, required=bool(args.config))
-        for key in ('lock_file', 'log_file'):
-            os.makedirs(os.path.dirname(cfg[key]), mode=0o700, exist_ok=True)
-        with os.fdopen(open_private(cfg['lock_file'], os.O_RDWR), 'rb') as lock:
+        with directory(cfg['volume'], flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK) as fd, \
+                os.fdopen(open_private(cfg['lock_file'], os.O_RDWR, create=True), 'rb') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print('another run holds the lock: ' + cfg['lock_file'], file=sys.stderr)
                 return EXIT_LOCKED
-            os.close(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND))
-            volume = cfg['volume']
-            with directory(os.path.dirname(volume) if os.path.isfile(volume) else volume) as fd:
-                report = run(cfg, args.dry_run, lambda _: free_fn(fd))
+            os.close(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND, create=True))
+            report = run(cfg, args.dry_run, lambda _: free_fn(fd))
             with os.fdopen(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
                 log.write(json.dumps(report) + '\n')
         return report['exit']
