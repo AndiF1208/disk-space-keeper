@@ -123,14 +123,13 @@ def within(child, parent):
     Identity (device and inode) also catches case-insensitive spellings and aliases.
     """
     parents = (parent, os.path.realpath(parent))
-    for spelling in (child, os.path.realpath(child)):
-        if any(spelling == p or spelling.startswith(p.rstrip('/') + '/') for p in parents):
-            return True
     for path in (child, os.path.realpath(child)):
-        while path != os.path.dirname(path):
+        if any(path == p or path.startswith(p.rstrip('/') + '/') for p in parents):
+            return True
+        while path:
             if os.path.exists(parent) and os.path.exists(path) and os.path.samefile(path, parent):
                 return True
-            path = os.path.dirname(path)
+            path = os.path.dirname(path.rstrip('/'))
     return False
 
 
@@ -139,8 +138,7 @@ def check_target(path, protected):
         raise Refused('target path contains a symlink')
     if within(expand('~'), path) or within('/System/Volumes/Data', path):
         raise Refused('target is the root, the home folder or one of its parents')
-    for p in protected:
-        entry = expand(p)
+    for entry in map(expand, protected):
         if within(path, entry) or within(entry, path):
             raise Refused('target overlaps protected path ' + entry)
 
@@ -185,10 +183,8 @@ def visit(parent, name, volume, cutoff=None, expected=None):
                 newest = max(newest, stamp)
         finally:
             os.close(fd)
-        if cutoff is not None:
-            os.rmdir(name, dir_fd=parent)
-    elif cutoff is not None:
-        os.unlink(name, dir_fd=parent)
+    if cutoff is not None:
+        (os.rmdir if stat.S_ISDIR(st.st_mode) else os.unlink)(name, dir_fd=parent)
     return size, newest, ident
 
 
@@ -294,7 +290,7 @@ def open_private(path, flags):
                      dir_fd=parent)
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise OSError(errno.EINVAL, 'not a regular file', path)
+        raise OSError(errno.EINVAL, 'not a regular file with exactly one hard link', path)
     return fd
 
 
@@ -319,8 +315,11 @@ def main(argv=None, free_fn=free_gb):
             except BlockingIOError:
                 print('another run holds the lock: ' + cfg['lock_file'], file=sys.stderr)
                 return EXIT_LOCKED
+            os.close(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND))
+            volume = cfg['volume']
+            with directory(volume if os.path.isdir(volume) else os.path.dirname(volume)) as fd:
+                report = run(cfg, args.dry_run, lambda _: free_fn(fd))
             with os.fdopen(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
-                report = run(cfg, args.dry_run, free_fn)
                 log.write(json.dumps(report) + '\n')
         return report['exit']
     except (ConfigError, OSError, RecursionError) as exc:

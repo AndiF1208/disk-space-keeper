@@ -456,14 +456,13 @@ class KeeperTest(unittest.TestCase):
 
         measured = []
 
-        def free(path):
-            measured.append(path)
-            os.stat(path)
+        def free(fd):
+            measured.append(os.fstat(fd))
             return 10
 
         with mock.patch.object(dsk, 'load_config', side_effect=retarget):
             self.assertEqual(self.run_main(cfg, free), dsk.EXIT_OK)
-        self.assertEqual(set(measured), {self.tmp})
+        self.assertTrue(all(os.path.samestat(st, os.stat(self.tmp)) for st in measured))
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.isfile(os.path.join(state, 'log')))
         self.assertEqual(os.listdir(keep), ['data'])
@@ -473,6 +472,153 @@ class KeeperTest(unittest.TestCase):
         with self.assertRaises(OSError):
             dsk.open_private(os.path.join(state, 'log'), os.O_WRONLY | os.O_APPEND)
         self.assertEqual(os.listdir(keep), ['data'])
+
+    def test_volume_descriptor_survives_component_replaced_by_symlink(self):
+        for regular in (False, True):
+            with self.subTest(regular=regular):
+                component = os.path.join(self.tmp, 'volume-' + str(regular))
+                os.mkdir(component)
+                volume = os.path.join(component, 'volume')
+                if regular:
+                    with open(volume, 'w'):
+                        pass
+                else:
+                    os.mkdir(volume)
+                original = os.stat(component if regular else volume)
+                old = self.make('old-' + str(regular), 100)
+                replacement = os.path.join(old, 'volume')
+                if regular:
+                    with open(replacement, 'w'):
+                        pass
+                else:
+                    os.mkdir(replacement)
+                for path in (replacement, old):
+                    os.utime(path, (self.now - 100 * HOUR,) * 2)
+                measured = []
+
+                def measure(fd):
+                    # A pathname-based implementation loses the volume when old is deleted.
+                    result = shutil.disk_usage(fd)
+                    self.assertGreater(result.total, 0)
+                    if isinstance(fd, int):
+                        self.assertTrue(os.path.samestat(original, os.fstat(fd)))
+                    measured.append(fd)
+                    if len(measured) == 1:
+                        os.rename(component, component + '-saved')
+                        os.symlink(old, component)
+                    return 10
+
+                self.assertEqual(self.run_main(self.cfg(volume=volume), measure), dsk.EXIT_OK)
+                with open(self.cfg()['log_file']) as fh:
+                    report = json.loads(fh.readlines()[-1])
+                self.assertEqual([entry['path'] for entry in report['deleted']], [old])
+                self.assertFalse(os.path.exists(old))
+                self.assertGreater(len(measured), 1)
+                self.assertEqual(len(set(measured)), 1)
+                with self.assertRaises(OSError):
+                    os.fstat(measured[0])
+                saved = component + '-saved' + ('' if regular else '/volume')
+                self.assertTrue(os.path.samestat(original, os.stat(saved)))
+
+    def test_volume_symlink_component_after_resolution_is_refused_before_measurement(self):
+        component = os.path.join(self.tmp, 'volume-parent')
+        os.mkdir(component)
+        volume = os.path.join(component, 'volume')
+        os.mkdir(volume)
+        load = dsk.load_config
+
+        def replace(*args, **kwargs):
+            cfg = load(*args, **kwargs)
+            os.rename(component, component + '-saved')
+            os.symlink(component + '-saved', component)
+            return cfg
+
+        measure = mock.Mock(return_value=10)
+        old = self.make('old', 100)
+        with mock.patch.object(dsk, 'load_config', side_effect=replace):
+            self.assertEqual(self.run_main(self.cfg(volume=volume), measure), dsk.EXIT_ERROR)
+        measure.assert_not_called()
+        self.assertTrue(os.path.exists(old))
+
+    def test_first_measurement_failure_keeps_entries_and_does_not_log(self):
+        old = self.make('old', 100)
+        cfg = self.cfg()
+        measure = mock.Mock(side_effect=OSError('first measurement failed'))
+        self.assertEqual(self.run_main(cfg, measure), dsk.EXIT_ERROR)
+        self.assertEqual(measure.call_count, 1)
+        self.assertTrue(os.path.exists(old))
+        with open(cfg['log_file']) as fh:
+            self.assertEqual(fh.read(), '')
+
+    def test_log_rechecked_after_hardlink_or_move_including_dry_run(self):
+        for change in ('hardlink', 'move', 'parent-symlink'):
+            for dry in (False, True):
+                with self.subTest(change=change, dry=dry):
+                    old = self.make('old-' + change + str(dry), 100)
+                    state = os.path.join(self.tmp, change + str(dry))
+                    os.mkdir(state)
+                    log = os.path.join(state, 'log')
+                    keep = self.make('keep-' + change + str(dry), 100, parent=self.tmp)
+                    destination = os.path.join(keep, 'log')
+                    with open(log, 'w') as fh:
+                        fh.write('original\n')
+                    cfg = self.cfg(log_file=log, protected=[keep])
+                    cfg_path = os.path.join(self.tmp, 'config.json')
+                    with open(cfg_path, 'w') as fh:
+                        json.dump(cfg, fh)
+                    changed = False
+
+                    def measure(_):
+                        nonlocal changed
+                        if not changed:
+                            changed = True
+                            if change == 'hardlink':
+                                os.link(log, destination)
+                            elif change == 'move':
+                                os.rename(log, destination)
+                                with open(log, 'w') as fh:
+                                    fh.write('replacement\n')
+                            else:
+                                os.rename(state, state + '-saved')
+                                os.symlink(state + '-saved', state)
+                        return 10
+
+                    stderr = io.StringIO()
+                    args = ['--config', cfg_path] + (['--dry-run'] if dry else [])
+                    with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                        result = dsk.main(args, free_fn=measure)
+                    self.assertEqual(result, dsk.EXIT_OK if change == 'move' else dsk.EXIT_ERROR)
+                    self.assertEqual(bool(stderr.getvalue()), change != 'move')
+                    self.assertEqual(os.path.exists(old), dry)
+                    original = log if change == 'parent-symlink' else destination
+                    with open(original) as fh:
+                        self.assertEqual(fh.read(), 'original\n')
+                    if change == 'move':
+                        with open(log) as fh:
+                            self.assertEqual(fh.readline(), 'replacement\n')
+                            report = json.loads(fh.readline())
+                            self.assertEqual(fh.read(), '')
+                        self.assertEqual(report['dry_run'], dry)
+                        self.assertEqual(report['exit'], dsk.EXIT_OK)
+                        self.assertIn(old, [entry['path'] for entry in report['deleted']])
+                    elif change == 'hardlink':
+                        self.assertIn('not a regular file with exactly one hard link', stderr.getvalue())
+
+    def test_root_identity_alias_is_refused_and_protects_every_descendant(self):
+        alias = os.path.join(self.tmp, 'root-alias')
+        os.mkdir(alias)
+        samefile = os.path.samefile
+
+        def root_alias(first, second):
+            return samefile('/' if first == alias else first, '/' if second == alias else second)
+
+        # Model a nonsymlink root alias even when /.vol is unavailable on the test host.
+        with mock.patch.object(dsk.os.path, 'samefile', side_effect=root_alias):
+            self.assertTrue(dsk.within(self.cache, alias))
+            with self.assertRaisesRegex(dsk.Refused, 'target is the root'):
+                dsk.check_target(alias, [])
+            with self.assertRaisesRegex(dsk.Refused, 'overlaps protected'):
+                dsk.check_target(self.cache, [alias])
 
     def test_unsearchable_target_is_an_error_and_missing_target_is_silent(self):
         lstat = os.lstat
