@@ -95,9 +95,6 @@ def load_config(path, required):
         raise ConfigError('emergency_gb, threshold_gb and target_gb must be finite numbers >= 0')
     if not numbers[0] <= numbers[1] <= numbers[2]:
         raise ConfigError('require emergency_gb <= threshold_gb <= target_gb')
-    for key in ('volume', 'lock_file', 'log_file'):
-        if not valid_path(cfg.get(key)):
-            raise ConfigError(key + ' must be a path starting with / or ~')
     if not isinstance(cfg.get('protected'), list) or not all(valid_path(p) for p in cfg['protected']):
         raise ConfigError('protected must be a list of paths starting with / or ~')
     if not isinstance(cfg.get('targets'), list):
@@ -107,7 +104,11 @@ def load_config(path, required):
                 and valid_number(t.get('min_age_hours'))):
             raise ConfigError('invalid target (need path, mode contents|whole, min_age_hours >= 0): %r' % (t,))
     for key in ('volume', 'lock_file', 'log_file'):
+        if not valid_path(cfg.get(key)):
+            raise ConfigError(key + ' must be a path starting with / or ~')
         value = expand(cfg[key])
+        cfg[key] = value = (os.path.realpath(value) if key == 'volume' else
+                            os.path.join(os.path.realpath(os.path.dirname(value)), os.path.basename(value)))
         for t in cfg['targets']:
             if within(value, expand(t['path'])):
                 raise ConfigError('%s must not be inside target %s' % (key, t['path']))
@@ -125,16 +126,11 @@ def within(child, parent):
     for spelling in (child, os.path.realpath(child)):
         if any(spelling == p or spelling.startswith(p.rstrip('/') + '/') for p in parents):
             return True
-    if not os.path.exists(parent):
-        return False
     for path in (child, os.path.realpath(child)):
-        while True:
-            if os.path.exists(path) and os.path.samefile(path, parent):
+        while path != os.path.dirname(path):
+            if os.path.exists(parent) and os.path.exists(path) and os.path.samefile(path, parent):
                 return True
-            up = os.path.dirname(path)
-            if up == path:
-                break
-            path = up
+            path = os.path.dirname(path)
     return False
 
 
@@ -198,12 +194,12 @@ def visit(parent, name, volume, cutoff=None, expected=None):
 
 def candidates(real, mode, cutoff):
     """(path, bytes, identity) eligible for deletion, oldest first."""
-    if mode == 'contents' and os.path.ismount(real):
-        raise Refused('target is a mount point')
     base = os.path.dirname(real) if mode == 'whole' else real
     found = []
     with directory(base) as fd:
         volume = os.fstat(fd).st_dev, os.fstatvfs(fd).f_fsid
+        if mode == 'contents' and volume[0] != os.stat('..', dir_fd=fd).st_dev:
+            raise Refused('target is a mount point')
         names = [os.path.basename(real)] if mode == 'whole' else os.listdir(fd)
         for name in names:
             try:
@@ -222,14 +218,19 @@ def remove(path, ident, cutoff):
         name = os.path.basename(path)
         if visit(fd, name, volume, expected=ident)[1] > cutoff:
             return False
-        visit(fd, name, volume, cutoff, expected=ident)
+        hidden = '.disk-space-keeper-' + os.urandom(16).hex()
+        os.rename(name, hidden, src_dir_fd=fd, dst_dir_fd=fd)
+        try:
+            visit(fd, hidden, volume, cutoff, expected=ident)
+        except (OSError, RecursionError) as exc:
+            raise OSError(errno.EIO, str(exc), os.path.join(os.path.dirname(path), hidden)) from exc
     return True
 
 
 def run(cfg, dry_run, free_fn=free_gb, now=None):
     """Clean up as configured and return the run report."""
     now = time.time() if now is None else now
-    volume = os.path.realpath(expand(cfg['volume']))
+    volume = cfg['volume']
     before = free_fn(volume)
     report = {'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
               'dry_run': dry_run, 'free_gb_before': round(before, 2),
@@ -288,14 +289,13 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
 
 def open_private(path, flags):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, flags | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, 'not a regular file', path)
-        return fd
-    except OSError:
-        os.close(fd)
-        raise
+    with directory(os.path.dirname(path)) as parent:
+        fd = os.open(os.path.basename(path), flags | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
+                     dir_fd=parent)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise OSError(errno.EINVAL, 'not a regular file', path)
+    return fd
 
 
 def main(argv=None, free_fn=free_gb):
@@ -313,14 +313,13 @@ def main(argv=None, free_fn=free_gb):
         return EXIT_OK
     try:
         cfg = load_config(args.config or DEFAULT_CONFIG_PATH, required=bool(args.config))
-        lock_path, log_path = expand(cfg['lock_file']), expand(cfg['log_file'])
-        with os.fdopen(open_private(lock_path, os.O_RDWR), 'rb') as lock:
+        with os.fdopen(open_private(cfg['lock_file'], os.O_RDWR), 'rb') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print('another run holds the lock: ' + lock_path, file=sys.stderr)
+                print('another run holds the lock: ' + cfg['lock_file'], file=sys.stderr)
                 return EXIT_LOCKED
-            with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
+            with os.fdopen(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
                 report = run(cfg, args.dry_run, free_fn)
                 log.write(json.dumps(report) + '\n')
         return report['exit']

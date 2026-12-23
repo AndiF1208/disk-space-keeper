@@ -323,7 +323,6 @@ class KeeperTest(unittest.TestCase):
                              ('directory', os.mkdir)):
             with self.subTest(name=name):
                 old = self.make('old-' + name, 100)
-                fresh = os.path.join(old, name)
                 first_stat = os.stat(old)
                 visits = 0
 
@@ -332,23 +331,148 @@ class KeeperTest(unittest.TestCase):
                     if os.path.samestat(first_stat, os.fstat(fd)):
                         visits += 1
                         if visits == 3:
-                            create(fresh)
+                            # The hidden entry is deliberately accessed through its open descriptor.
+                            current = os.getcwd()
+                            try:
+                                os.fchdir(fd)
+                                create(name)
+                            finally:
+                                os.chdir(current)
                     return listdir(fd)
 
                 with mock.patch.object(dsk.os, 'listdir', side_effect=add_during_deletion):
                     report = self.run_keeper(self.cfg(), lambda _: 10)
-                self.assertTrue(os.path.lexists(fresh))
+                hidden = next(os.path.join(self.cache, n) for n in os.listdir(self.cache)
+                              if os.stat(os.path.join(self.cache, n)).st_ino == first_stat.st_ino)
+                self.assertTrue(os.path.lexists(os.path.join(hidden, name)))
+                self.assertIn(hidden, report['errors'][0]['error'])
                 self.assertEqual(report['deleted'], [])
                 self.assertEqual(report['exit'], dsk.EXIT_ERROR)
                 self.assertEqual([e['path'] for e in report['errors']], [old])
 
     def test_contents_target_mount_is_skipped(self):
         old = self.make('old', 100)
-        with mock.patch.object(dsk.os.path, 'ismount', side_effect=lambda path: path == self.cache):
+        real_stat = os.stat
+
+        def mounted_parent(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if path == '..' and 'dir_fd' in kwargs:
+                return mock.Mock(st_dev=result.st_dev + 1)
+            return result
+
+        with mock.patch.object(dsk.os, 'stat', side_effect=mounted_parent):
             report = self.run_keeper(self.cfg(), lambda _: 10)
         self.assertTrue(os.path.exists(old))
         self.assertEqual([e['path'] for e in report['skipped']], [self.cache])
         self.assertEqual(report['exit'], dsk.EXIT_OK)
+
+    def test_renamed_entry_isolated_and_errors_leave_hidden_remainder(self):
+        real_visit = dsk.visit
+        for kind in ('file', 'directory'):
+            for outcome in ('delete', 'young', 'error'):
+                with self.subTest(kind=kind, outcome=outcome):
+                    path = self.make(kind + '-' + outcome, 100)
+                    if kind == 'file':
+                        shutil.rmtree(path)
+                        with open(path, 'w') as fh:
+                            fh.write('original')
+                        os.utime(path, (self.now - 100 * HOUR,) * 2)
+                    st = os.stat(path)
+                    ident = st.st_dev, st.st_ino
+
+                    def during_visit(fd, name, volume, cutoff=None, expected=None):
+                        if expected == ident:
+                            if outcome == 'young' and cutoff is None:
+                                self.assertEqual(name, os.path.basename(path))
+                                os.utime(name, None, dir_fd=fd)
+                            elif cutoff is not None:
+                                self.assertTrue(name.startswith('.disk-space-keeper-'))
+                                os.mkdir(path)
+                                if outcome == 'error':
+                                    raise PermissionError('injected deletion failure')
+                        return real_visit(fd, name, volume, cutoff, expected)
+
+                    cfg = self.cfg(targets=[dict(path=path, mode='whole', min_age_hours=24)])
+                    with mock.patch.object(dsk, 'visit', side_effect=during_visit):
+                        report = self.run_keeper(cfg, lambda _: 10)
+                    hidden = [os.path.join(self.cache, n) for n in os.listdir(self.cache)
+                              if n.startswith('.disk-space-keeper-')
+                              and os.stat(os.path.join(self.cache, n)).st_ino == ident[1]]
+                    self.assertEqual(report['exit'], dsk.EXIT_ERROR if outcome == 'error' else dsk.EXIT_OK)
+                    if outcome == 'error':
+                        self.assertEqual(len(hidden), 1)
+                        self.assertIn(hidden[0], report['errors'][0]['error'])
+                        self.assertIn('injected deletion failure', report['errors'][0]['error'])
+                        self.assertEqual(report['deleted'], [])
+                    else:
+                        self.assertEqual(hidden, [])
+                        self.assertEqual([e['path'] for e in report['deleted']],
+                                         [path] if outcome == 'delete' else [])
+                    if outcome == 'young':
+                        self.assertEqual(os.stat(path).st_ino, ident[1])
+                    else:
+                        self.assertEqual(os.listdir(path), [])
+
+    def test_private_hardlinks_refused_before_cleanup_or_dry_run_write(self):
+        keep = self.make('protected', 100, parent=self.tmp)
+        source = os.path.join(keep, 'data')
+        with open(source, 'rb') as fh:
+            original = fh.read()
+        for key in ('lock_file', 'log_file'):
+            for dry in (False, True):
+                with self.subTest(key=key, dry=dry):
+                    alias = os.path.join(self.tmp, key + str(dry))
+                    os.link(source, alias)
+                    old = self.make(key + str(dry), 100)
+                    free = mock.Mock(return_value=10)
+                    args = ('--dry-run',) if dry else ()
+                    self.assertEqual(self.run_main(self.cfg(protected=[keep], **{key: alias}),
+                                                   free, *args), dsk.EXIT_ERROR)
+                    free.assert_not_called()
+                    self.assertTrue(os.path.exists(old))
+                    with open(source, 'rb') as fh:
+                        self.assertEqual(fh.read(), original)
+
+    def test_resolved_volume_and_private_parents_are_pinned(self):
+        state = os.path.join(self.tmp, 'state')
+        os.mkdir(state)
+        keep = self.make('protected', 100, parent=self.tmp)
+        old = self.make('old', 100)
+        volume = os.path.join(self.tmp, 'volume-link')
+        parent = os.path.join(self.tmp, 'state-link')
+        os.symlink(self.tmp, volume)
+        os.symlink(state, parent)
+        cfg = self.cfg(volume=volume, protected=[keep],
+                       lock_file=os.path.join(parent, 'lock'), log_file=os.path.join(parent, 'log'))
+        load = dsk.load_config
+
+        def retarget(*args, **kwargs):
+            loaded = load(*args, **kwargs)
+            os.unlink(volume)
+            os.symlink(old, volume)
+            os.unlink(parent)
+            os.symlink(keep, parent)
+            return loaded
+
+        measured = []
+
+        def free(path):
+            measured.append(path)
+            os.stat(path)
+            return 10
+
+        with mock.patch.object(dsk, 'load_config', side_effect=retarget):
+            self.assertEqual(self.run_main(cfg, free), dsk.EXIT_OK)
+        self.assertEqual(set(measured), {self.tmp})
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.isfile(os.path.join(state, 'log')))
+        self.assertEqual(os.listdir(keep), ['data'])
+        # Replacing a component of the resolved parent itself must fail closed.
+        os.rename(state, state + '-saved')
+        os.symlink(keep, state)
+        with self.assertRaises(OSError):
+            dsk.open_private(os.path.join(state, 'log'), os.O_WRONLY | os.O_APPEND)
+        self.assertEqual(os.listdir(keep), ['data'])
 
     def test_unsearchable_target_is_an_error_and_missing_target_is_silent(self):
         lstat = os.lstat
