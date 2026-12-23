@@ -284,7 +284,6 @@ def run(cfg, dry_run, free_fn=free_gb, now=None):
 
 
 def open_private(path, flags):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     with directory(os.path.dirname(path)) as parent:
         fd = os.open(os.path.basename(path), flags | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
                      dir_fd=parent)
@@ -309,6 +308,8 @@ def main(argv=None, free_fn=free_gb):
         return EXIT_OK
     try:
         cfg = load_config(args.config or DEFAULT_CONFIG_PATH, required=bool(args.config))
+        for key in ('lock_file', 'log_file'):
+            os.makedirs(os.path.dirname(cfg[key]), mode=0o700, exist_ok=True)
         with os.fdopen(open_private(cfg['lock_file'], os.O_RDWR), 'rb') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -317,7 +318,7 @@ def main(argv=None, free_fn=free_gb):
                 return EXIT_LOCKED
             os.close(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND))
             volume = cfg['volume']
-            with directory(volume if os.path.isdir(volume) else os.path.dirname(volume)) as fd:
+            with directory(os.path.dirname(volume) if os.path.isfile(volume) else volume) as fd:
                 report = run(cfg, args.dry_run, lambda _: free_fn(fd))
             with os.fdopen(open_private(cfg['log_file'], os.O_WRONLY | os.O_APPEND), 'a', encoding='utf-8') as log:
                 log.write(json.dumps(report) + '\n')

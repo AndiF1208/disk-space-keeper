@@ -57,7 +57,7 @@ Without `--config`, the script uses the built-in defaults shown in [`config.exam
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `volume` | `~` | Path whose volume is measured |
+| `volume` | `~` | Path whose volume is measured. Must exist. This folder (or its parent for a file), the folders of `lock_file` and `log_file`, and all folders above them must be readable. Otherwise, the run exits with code 5 and deletes nothing. |
 | `threshold_gb` | `25` | Start cleaning below this many free GB (decimal, as Finder shows them) |
 | `target_gb` | `30` | Stop cleaning once this many GB are free |
 | `emergency_gb` | `5` | Exit with code 3 if free space is still below this after a run without errors |

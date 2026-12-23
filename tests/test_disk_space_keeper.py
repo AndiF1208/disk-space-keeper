@@ -550,6 +550,49 @@ class KeeperTest(unittest.TestCase):
         with open(cfg['log_file']) as fh:
             self.assertEqual(fh.read(), '')
 
+    def test_missing_volume_with_existing_parent_never_cleans_or_logs(self):
+        for dry in (False, True):
+            with self.subTest(dry=dry):
+                old = self.make('old-missing-' + str(dry), 100)
+                cfg = self.cfg(volume=os.path.join(self.tmp, 'missing-volume'))
+                measure = mock.Mock(return_value=10)
+                args = ('--dry-run',) if dry else ()
+                self.assertEqual(self.run_main(cfg, measure, *args), dsk.EXIT_ERROR)
+                measure.assert_not_called()
+                self.assertTrue(os.path.exists(old))
+                with open(cfg['log_file']) as fh:
+                    self.assertEqual(fh.read(), '')
+
+    def test_log_ancestor_replaced_by_symlink_does_not_create_protected_folders(self):
+        for dry in (False, True):
+            with self.subTest(dry=dry):
+                state = os.path.join(self.tmp, 'state-' + str(dry))
+                keep = self.make('protected-' + str(dry), 100, parent=self.tmp)
+                data = os.path.join(keep, 'data')
+                with open(data, 'rb') as fh:
+                    original = fh.read()
+                before = os.stat(keep)
+                cfg = self.cfg(log_file=os.path.join(state, 'nested', 'log'), protected=[keep])
+                changed = False
+
+                def measure(_):
+                    nonlocal changed
+                    if not changed:
+                        changed = True
+                        os.rename(state, state + '-saved')
+                        os.symlink(keep, state)
+                    return 10
+
+                args = ('--dry-run',) if dry else ()
+                self.assertEqual(self.run_main(cfg, measure, *args), dsk.EXIT_ERROR)
+                self.assertTrue(changed)
+                self.assertEqual(os.listdir(keep), ['data'])
+                self.assertEqual(os.stat(keep).st_mtime_ns, before.st_mtime_ns)
+                with open(data, 'rb') as fh:
+                    self.assertEqual(fh.read(), original)
+                with open(os.path.join(state + '-saved', 'nested', 'log')) as fh:
+                    self.assertEqual(fh.read(), '')
+
     def test_log_rechecked_after_hardlink_or_move_including_dry_run(self):
         for change in ('hardlink', 'move', 'parent-symlink'):
             for dry in (False, True):
