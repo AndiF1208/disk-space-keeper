@@ -835,20 +835,13 @@ class KeeperTest(unittest.TestCase):
                             raise OSError('injected fstat failure')
                         return fstat(fd)
 
-                    try:
-                        with mock.patch.object(dsk.os, 'open', side_effect=record), \
-                                mock.patch.object(dsk.os, 'fstat', side_effect=validate):
-                            with self.assertRaises(OSError):
-                                dsk.open_private(path, flags)
-                        self.assertEqual(len(opened), 1)
+                    with mock.patch.object(dsk.os, 'open', side_effect=record), \
+                            mock.patch.object(dsk.os, 'fstat', side_effect=validate):
                         with self.assertRaises(OSError):
-                            fstat(opened[0])
-                    finally:
-                        for fd in opened:
-                            try:
-                                os.close(fd)
-                            except OSError:
-                                pass
+                            dsk.open_private(path, flags)
+                    self.assertEqual(len(opened), 1)
+                    with self.assertRaises(OSError):
+                        fstat(opened[0])
 
     def test_disappearing_path_is_not_identical(self):
         child, parent = os.path.join(self.tmp, 'child'), os.path.join(self.tmp, 'parent')
